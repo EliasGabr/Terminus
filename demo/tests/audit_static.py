@@ -31,6 +31,7 @@ def main() -> None:
         "24B156",
         "iPhone19,2",
         "24A446",
+        "iPhone14,2",
         "iPhone19,4",
         "24A94425",
     ):

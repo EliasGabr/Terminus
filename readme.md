@@ -17,6 +17,7 @@ Terminus has been tested on these device/build pairs:
 | Device | iOS version | Build |
 | --- | --- | --- |
 | iPad mini (A17 Pro, `iPad16,1`) | 27.2.1 | `24B156` |
+| iPhone 13 Pro (`iPhone14,2`) | 27.0.1 | `24A446` |
 | iPhone 11 (`iPhone12,1`) | 27.2.1 | `24B156` |
 | iPhone 11 Pro (`iPhone12,3`) | 27.2.1 | `24B156` |
 | iPhone SE (2nd generation, `iPhone12,8`) | 27.0.1 | `24A446` |
@@ -45,6 +46,16 @@ build; see `device_profiles/iphone15,4-24a446.json`.
 The `iPhone19,2` / `24A446` profile is runtime-validated on iPhone 18 Pro. Its
 `arm64e.x1` kernel layout, H18 carrier planes, scratch window, standard kernel
 I/O proof and acknowledged bulk session were all verified on the exact build.
+
+The `iPhone14,2` / `24A446` profile is runtime-validated on iPhone 13 Pro.
+It keeps the older 39-bit `0xfffffff...` kernel VA layout and uses the H18
+carrier geometry under the A15 `AppleH11ANEInterface`. The KRW proof, the Duo
+RemoteCall path, and the overlay were verified on the exact build (`getpid`
+returns 37; the overlay reports `animation_keys count=2`, `hidden=0`, and
+`overlay=PASS`). During the overlay, this target keeps the bulk read session
+open across the exception replies so the `thread_options` write uses the
+readback-verified observed route instead of the 1.5 s exact-write visibility
+timeout.
 
 ## ANE parser bug
 
@@ -151,6 +162,8 @@ stops returning pages.
   by wh1te4ever.
 - [Dopamine](https://github.com/opa334/Dopamine) by opa334.
 - [libkrw](https://github.com/Siguza/libkrw) by Siguza.
+- [H4CNPE](https://github.com/H4CNPE) for the iPhone16,2 / 24A446 target
+  profile and RemoteCall support that the iPhone14,2 port builds on.
 
 ## License
 
