@@ -68,10 +68,10 @@ jobs:
 
       - name: Package unsigned Demo IPA
         run: |
-          rm -rf DemoPayload Demo.ipa
-          mkdir -p DemoPayload
-          cp -R demo-build/Release-iphoneos/Demo.app DemoPayload/
-          zip -qry Demo.ipa DemoPayload
+          rm -rf Payload Demo.ipa
+          mkdir -p Payload
+          cp -R demo-build/Release-iphoneos/Demo.app Payload/
+          zip -qry Demo.ipa Payload
 
       - name: Upload Demo IPA
         uses: actions/upload-artifact@v7
