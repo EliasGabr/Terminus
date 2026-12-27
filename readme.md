@@ -41,7 +41,10 @@ before ANE initialization.
 The `iPhone15,4` / `24A446` profile is runtime-validated on iPhone 15. Its
 retargeted H18 carrier planes, scratch window, standard kernel I/O proof,
 unaligned cross-qword write and exact restore were all verified on the exact
-build; see `device_profiles/iphone15,4-24a446.json`.
+build; see `device_profiles/iphone15,4-24a446.json`. The Demo RemoteCall path
+also admits this target using the shared 39-bit H18 offset layout, its exact
+PID hash descriptor, and live SpringBoard PID resolution for the zeroed
+`allproc` slot; on-device overlay validation on iPhone 15 is still pending.
 
 The `iPhone19,2` / `24A446` profile is runtime-validated on iPhone 18 Pro. Its
 `arm64e.x1` kernel layout, H18 carrier planes, scratch window, standard kernel

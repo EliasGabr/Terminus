@@ -2,6 +2,7 @@
 
 #import "offsets_24a94425.h"
 
+#import <CoreFoundation/CoreFoundation.h>
 #import <dlfcn.h>
 #import <errno.h>
 #import <mach/arm/thread_status.h>
@@ -71,6 +72,7 @@ typedef struct {
 _Static_assert(sizeof(RCDuoProcBSDInfo) == 136,
                "unexpected proc_bsdinfo ABI");
 extern int proc_pidinfo(int, int, uint64_t, void *, int);
+extern int proc_listallpids(void *, int);
 
 static NSString *const KRWDuoRCErrorDomain = @"com.0xjohnny.krw.duo-rc";
 
@@ -79,14 +81,13 @@ static const uint64_t kDuoVASign = 0x20000000000ULL;
 static const uint64_t kDuoTagMask = 0x0f00000000000000ULL;
 static const uint64_t kDuoUserVAMask = 0x7fffffffffULL;
 
-/* iPhone14,2 / 24A446 keeps the older 0xfffffff... kernel layout whose VA
- * is 39 bits wide (the same layout the 24B156 legacy code documents).  The
- * 0xfffffe... A18/A19 targets use a 42-bit VA.  Canonicalizing with the
- * wrong width turns a ptrauth-signed pointer into a non-kernel value:
+/* iPhone14,2 and iPhone15,4 / 24A446 keep the older 0xfffffff... kernel
+ * layout whose VA is 39 bits wide (the same layout the 24B156 legacy code
+ * documents).  The 0xfffffe... A18/A19 targets use a 42-bit VA.  Canonicalizing
+ * with the wrong width turns a ptrauth-signed pointer into a non-kernel value:
  * 0x43b4d965fc689380 -> 39-bit 0xffffffe5fc689380 (valid), 42-bit 0x165fc689380. */
 static BOOL RCIsOldKernelVALayout(void) {
-    return KRWDuoRemoteCallCurrentTarget() ==
-        KRWDuoRemoteCallTarget24A446H18Phone14;
+    return KRWDuoRemoteCallIsH18Phone24A446();
 }
 static uint64_t RCVAMask(void) {
     return RCIsOldKernelVALayout() ? 0x7fffffffffULL : kDuoVAMask;
@@ -794,6 +795,209 @@ static BOOL RCResolveProcByName(const char *wanted, uint64_t slide,
     }
     if (error) *error = RCError(24, [NSString stringWithFormat:
         @"process %s was absent from allproc", wanted]);
+    return NO;
+}
+
+static pid_t RCSpringBoardPIDFromSpringBoardServices(void) {
+    static dispatch_once_t once;
+    static void *framework;
+    static int (*lookup)(CFStringRef, pid_t *);
+    dispatch_once(&once, ^{
+        framework = dlopen(
+            "/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",
+            RTLD_LAZY | RTLD_LOCAL);
+        if (!framework) return;
+        lookup = (int (*)(CFStringRef, pid_t *))(void *)dlsym(
+            framework, "SBSProcessIDForDisplayIdentifier");
+    });
+    if (!lookup) return -1;
+    pid_t pid = 0;
+    int result = lookup(CFSTR("com.apple.springboard"), &pid);
+    if (pid > 1) return pid;
+    /* Some SpringBoardServices revisions expose the pid directly from this
+     * lookup; tolerate that ABI as well as the out-parameter form. */
+    if (result > 1) return (pid_t)result;
+    return -1;
+}
+
+/* allproc is left zero on the H18 24A446 targets.  Resolve launchd through
+ * the instruction-verified PID hash descriptor, then follow p_list.le_prev
+ * from launchd to the processes inserted after it (p_list is inserted at
+ * the allproc head, so le_prev walks toward newer procs). */
+static BOOL RCResolveProcByNameViaPIDHashWalk(const char *wanted,
+                                              uint64_t slide,
+                                              uint64_t *procOut,
+                                              pid_t *pidOut,
+                                              NSError **error) {
+    const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
+    NSError *operationError = nil;
+    uint64_t proc = 0;
+    if (!RCResolveProcByPID(1, slide, &proc, &operationError)) {
+        if (error) *error = operationError;
+        return NO;
+    }
+    for (unsigned index = 0; index < 4096 && RCIsKernelPointer(proc);
+         ++index) {
+        char name[17] = {0};
+        uint32_t pid = 0;
+        if (!RCRead(proc + o->proc_name, name, sizeof(name) - 1,
+                    &operationError, @"proc.p_comm") ||
+            !RCRead32(proc + o->proc_pid, &pid, &operationError,
+                      @"proc.p_pid")) {
+            if (error) *error = operationError;
+            return NO;
+        }
+        if (strncmp(name, wanted, sizeof(name) - 1) == 0) {
+            *procOut = proc;
+            if (pidOut) *pidOut = (pid_t)pid;
+            return YES;
+        }
+        if (pid == 0 || pid > 1000000) break;
+        uint64_t rawPrev = 0;
+        if (!RCRead64(proc + o->proc_list_next + 8, &rawPrev,
+                      &operationError, @"proc.p_list.le_prev")) {
+            if (error) *error = operationError;
+            return NO;
+        }
+        if (!rawPrev) break;
+        uint64_t prev = RCPointerForAccess(rawPrev);
+        if (!RCIsKernelPointer(prev) || prev == proc) break;
+        proc = prev;
+    }
+    if (error) *error = RCError(24, [NSString stringWithFormat:
+        @"process %s was absent from PID-hash list walk", wanted]);
+    return NO;
+}
+
+static BOOL RCResolveProcByNameViaProcList(const char *wanted,
+                                           uint64_t slide,
+                                           uint64_t *procOut,
+                                           pid_t *pidOut,
+                                           NSError **error) {
+    const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
+    int count = proc_listallpids(NULL, 0);
+    if (count <= 0) {
+        if (error) *error = RCError(24,
+            @"proc_listallpids process count unavailable");
+        return NO;
+    }
+    if (count > 4096) count = 4096;
+    size_t capacity = (size_t)count + 64;
+    pid_t *pids = calloc(capacity, sizeof(pid_t));
+    if (!pids) {
+        if (error) *error = RCError(24,
+            @"proc_listallpids allocation failed");
+        return NO;
+    }
+    int filled = proc_listallpids(pids,
+        (int)(capacity * sizeof(pid_t)));
+    if (filled <= 0) {
+        free(pids);
+        if (error) *error = RCError(24,
+            @"proc_listallpids returned no processes");
+        return NO;
+    }
+    if ((size_t)filled > capacity) filled = (int)capacity;
+    BOOL found = NO;
+    for (int index = 0; index < filled && !found; ++index) {
+        pid_t pid = pids[index];
+        if (pid <= 1) continue;
+        uint64_t proc = 0;
+        NSError *probeError = nil;
+        if (!RCResolveProcByPID(pid, slide, &proc, &probeError)) continue;
+        char name[17] = {0};
+        if (!RCRead(proc + o->proc_name, name, sizeof(name) - 1,
+                    &probeError, @"proc.p_comm") ||
+            strncmp(name, wanted, sizeof(name) - 1) != 0) continue;
+        *procOut = proc;
+        if (pidOut) *pidOut = pid;
+        found = YES;
+    }
+    free(pids);
+    if (!found && error) *error = RCError(24, [NSString stringWithFormat:
+        @"process %s was absent from proc_listallpids", wanted]);
+    return found;
+}
+
+static BOOL RCResolveSpringBoardProc(uint64_t slide, uint64_t *procOut,
+                                     pid_t *pidOut,
+                                     krw_log_block_t logger,
+                                     NSError **error) {
+    const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
+    NSError *resolveError = nil;
+    if (o->allproc != 0) {
+        if (RCResolveProcByName("SpringBoard", slide, procOut, pidOut,
+                                &resolveError)) {
+            RCLog(logger,
+                @"RC DUO TARGET_RESOLVE source=allproc pid=%d proc=0x%016llx",
+                pidOut ? (int)*pidOut : -1,
+                (unsigned long long)(procOut ? *procOut : 0));
+            return YES;
+        }
+        RCLog(logger,
+            @"RC DUO TARGET_RESOLVE source=allproc failed error=%@",
+            resolveError.localizedDescription ?: @"unknown");
+    } else {
+        RCLog(logger,
+            @"RC DUO TARGET_RESOLVE source=allproc unavailable offset=0");
+    }
+
+    pid_t sbsPID = RCSpringBoardPIDFromSpringBoardServices();
+    if (sbsPID > 1) {
+        uint64_t proc = 0;
+        NSError *probeError = nil;
+        if (RCResolveProcByPID(sbsPID, slide, &proc, &probeError)) {
+            char name[17] = {0};
+            if (RCRead(proc + o->proc_name, name, sizeof(name) - 1,
+                       &probeError, @"SpringBoard proc name") &&
+                strcmp(name, "SpringBoard") == 0) {
+                if (procOut) *procOut = proc;
+                if (pidOut) *pidOut = sbsPID;
+                RCLog(logger,
+                    @"RC DUO TARGET_RESOLVE source=SpringBoardServices pid=%d proc=0x%016llx",
+                    (int)sbsPID, (unsigned long long)proc);
+                return YES;
+            }
+        }
+        RCLog(logger,
+            @"RC DUO TARGET_RESOLVE source=SpringBoardServices rejected pid=%d error=%@",
+            (int)sbsPID,
+            probeError.localizedDescription ?: @"name mismatch");
+    } else {
+        RCLog(logger,
+            @"RC DUO TARGET_RESOLVE source=SpringBoardServices unavailable");
+    }
+
+    resolveError = nil;
+    if (RCResolveProcByNameViaProcList("SpringBoard", slide, procOut,
+                                       pidOut, &resolveError)) {
+        RCLog(logger,
+            @"RC DUO TARGET_RESOLVE source=proc-list pid=%d proc=0x%016llx",
+            pidOut ? (int)*pidOut : -1,
+            (unsigned long long)(procOut ? *procOut : 0));
+        return YES;
+    }
+    RCLog(logger,
+        @"RC DUO TARGET_RESOLVE source=proc-list failed error=%@",
+        resolveError.localizedDescription ?: @"unknown");
+
+    resolveError = nil;
+    if (RCResolveProcByNameViaPIDHashWalk("SpringBoard", slide, procOut,
+                                          pidOut, &resolveError)) {
+        RCLog(logger,
+            @"RC DUO TARGET_RESOLVE source=pidhash-walk pid=%d proc=0x%016llx",
+            pidOut ? (int)*pidOut : -1,
+            (unsigned long long)(procOut ? *procOut : 0));
+        return YES;
+    }
+    RCLog(logger,
+        @"RC DUO TARGET_RESOLVE source=pidhash-walk failed error=%@",
+        resolveError.localizedDescription ?: @"unknown");
+    RCLog(logger,
+        @"RC DUO TARGET_RESOLVE result=FAIL error=%@",
+        resolveError.localizedDescription ?: @"unknown");
+    if (error) *error = resolveError ?:
+        RCError(24, @"SpringBoard process resolution failed");
     return NO;
 }
 
@@ -6190,6 +6394,11 @@ static BOOL RCDisablePlatformTaskPolicy(
     if (wordAddressOut) *wordAddressOut = 0;
     if (originalWordOut) *originalWordOut = 0;
     if (mutatedOut) *mutatedOut = NO;
+    if (o->platform_task_policy == 0) {
+        RCLog(logger,
+            @"RC DUO TASK_PORT policy_bypass skipped=offset-unavailable");
+        return YES;
+    }
 
     uint64_t policy = 0;
     NSError *operationError = nil;
@@ -9026,9 +9235,7 @@ static BOOL RCDuoRunOverlay(
      * kept inside the watchdog window by the bulk read session opened below,
      * which turns each exception-reply option write into an observed write. */
     BOOL useCommonRunLoopMode =
-        KRWDuoRemoteCallCurrentTarget() ==
-            KRWDuoRemoteCallTarget24A446H18Phone14 &&
-        runLoopCommonMode != 0;
+        KRWDuoRemoteCallIsH18Phone24A446() && runLoopCommonMode != 0;
     if (useCommonRunLoopMode) runLoopMode = runLoopCommonMode;
     if (!objcMsgSend || !mallocFn || !memsetFn || !setjmpFn ||
         !difftimeFn || !atofFn || !runLoopFn || !runLoopMode) {
@@ -9235,8 +9442,7 @@ static BOOL RCDuoRunOverlay(
      * On the A15 the common-mode loop above returns immediately, so the
      * watchdog safety comes from the observed-write bulk session, not from
      * this nested run loop. */
-    if (KRWDuoRemoteCallCurrentTarget() ==
-            KRWDuoRemoteCallTarget24A446H18Phone14 &&
+    if (KRWDuoRemoteCallIsH18Phone24A446() &&
         !RCDuoRemotePhasePause(signer, targetThread, targetOriginalOptions,
             exceptionPort, pending, pendingActive,
             RCDuoOverlayPhasePauseSeconds, difftimeFn, runLoopFn,
@@ -9505,9 +9711,9 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
     if (springBoardPID > 1) {
         if (!RCResolveProcByPID(springBoardPID, info.kernelSlide,
                                 &targetProc, &operationError)) goto cleanup;
-    } else if (!RCResolveProcByName("SpringBoard", info.kernelSlide,
-                                    &targetProc, &springBoardPID,
-                                    &operationError)) {
+    } else if (!RCResolveSpringBoardProc(info.kernelSlide, &targetProc,
+                                         &springBoardPID, logger,
+                                         &operationError)) {
         goto cleanup;
     }
     selfTask = selfProc + o->proc_task;
@@ -9860,9 +10066,8 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
             firstException.state.flags]);
         goto cleanup;
     }
-    if (KRWDuoRemoteCallCurrentTarget() ==
-            KRWDuoRemoteCallTarget24A446H18Phone14) {
-        /* The A15's exact 64-bit option write loads a fresh maxq model and
+    if (KRWDuoRemoteCallIsH18Phone24A446()) {
+        /* The A15/A16 exact 64-bit option write loads a fresh maxq model and
          * leaves it resident for the 1.5 s visibility timeout. Keeping the
          * bulk read session open makes every exception-reply write use the
          * observed (readback-verified) route with immediate unload, so the

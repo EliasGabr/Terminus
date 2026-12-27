@@ -32,6 +32,7 @@ def main() -> None:
         "iPhone19,2",
         "24A446",
         "iPhone14,2",
+        "iPhone15,4",
         "iPhone19,4",
         "24A94425",
     ):
@@ -50,9 +51,27 @@ def main() -> None:
         "krw_duo_remote_call",
         "restore=outer-run-loop",
         "24A446 final nested run loop is disabled",
+        "KRWDuoRemoteCallIsH18Phone24A446",
+        "RCSpringBoardPIDFromSpringBoardServices",
+        "SBSProcessIDForDisplayIdentifier",
+        "RCResolveProcByNameViaPIDHashWalk",
+        "RCResolveProcByNameViaProcList",
+        "proc_listallpids",
+        "policy_bypass skipped=offset-unavailable",
     ):
         assert invariant in duo
-    for value in ("0xfffffe000b7c8840", "0xfffffe000b87f948"):
+    for value in (
+        "0xfffffe000b7c8840",
+        "0xfffffe000b87f948",
+        "0xfffffff00adb41f8",
+        "0xfffffff00af97108",
+    ):
+        assert value in offsets
+    for value in (
+        "iPhone15,4",
+        "0xfffffff00af97108",
+        "KRWDuoRemoteCallTarget24A446H18Phone15",
+    ):
         assert value in offsets
 
     print("PASS")

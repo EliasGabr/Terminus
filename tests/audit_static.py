@@ -82,6 +82,9 @@ def main() -> None:
     profile = json.loads(read(ROOT / "device_profiles" / "iphone15,4-24a446.json"))
     assert profile["status"] == "runtime-validated"
     assert profile["runtime_validated"] is True
+    verify_15 = read(ROOT / "tools" / "verify_iphone15,4_24a446.py")
+    assert profile["kernel_sha256"] in verify_15
+    assert "0xFFFFFFF00AF97108" in verify_15
     assert "| iPhone 15 (`iPhone15,4`) | 27.0.1 | `24A446` |" in readme
     assert "https://x.com/ecc521" in readme
     assert "ecdsa521" not in readme

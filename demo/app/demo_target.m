@@ -40,5 +40,10 @@ RCDemoTarget RCDemoCurrentTarget(NSString **machineOut, NSString **buildOut)
         /* Old 39-bit VA layout, same A15/H11 ANE geometry as iPhone14,3. */
         return RCDemoTargetX1Phone24A446;
     }
+    if ([machine isEqualToString:@"iPhone15,4"] &&
+        [build isEqualToString:@"24A446"]) {
+        /* Old 39-bit VA layout, A16/H15 ANE geometry (H18 carrier). */
+        return RCDemoTargetX1Phone24A446;
+    }
     return RCDemoTargetUnsupported;
 }

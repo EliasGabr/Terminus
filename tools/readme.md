@@ -4,3 +4,5 @@
 - `model_building/` contains the retained HWX carrier builders and inspector.
 - `remotecall_layout/` contains the XNU layout probes used for RemoteCall.
 - `duo_write_debug/` contains the Duo model-value inspector.
+- `verify_iphone14,2_24a446.py` / `verify_iphone15,4_24a446.py` check the
+  exact-build kernelcaches against the 24A446 RemoteCall offsets.
